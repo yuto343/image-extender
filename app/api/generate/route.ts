@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { resolveProvider } from '@/app/lib/provider'
+import { openaiGenerateImage } from '@/app/lib/openaiServer'
 
 const DEFAULT_MODEL = 'google/gemini-3.1-flash-image-preview'
 
@@ -68,6 +70,29 @@ export async function POST(request: NextRequest) {
       propCount,
       propRefImage,
       propAvoidHint,
+      // Snap mode (Buildings / Objects) — a SINGLE standalone item rendered as
+      // clean pixel art on its own 1024×1024 magenta canvas (one call per item).
+      // `snapSubject` is the noun ("building"/"object"); `snapDesc` is the
+      // art-director's brief; `snapRefImage` is an optional style reference.
+      snapMode,
+      snapSubject,
+      snapDesc,
+      snapRefImage,
+      // Snap EDIT — when the user selects an existing item and asks for a
+      // targeted change ("remove the antenna"), the current render is the edit
+      // base and `snapReviseNotes` is the instruction.
+      snapReviseImage,
+      snapReviseNotes,
+      // Parallax layer revision — when the user wants targeted changes to an
+      // existing layer, the client sends the current render (`reviseImage`)
+      // plus free-text change notes (`reviseNotes`). We attach the render as
+      // the edit base and ask the model to change only what's requested.
+      reviseImage,
+      reviseNotes,
+      // Parallax style reference — a single image whose palette/lighting/mood
+      // the layer must match (used by "build all layers from an image"). Unlike
+      // reviseImage it is a STYLE reference, not an edit base.
+      layerRefImage,
     } = await request.json()
 
     if (!prompt || !width || !height) {
@@ -77,18 +102,27 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const openRouterKey = (typeof apiKey === 'string' && apiKey.trim())
-      ? apiKey.trim()
-      : process.env.OPENROUTER_API_KEY
+    const modelId = (typeof model === 'string' && model.trim()) ? model.trim() : DEFAULT_MODEL
+    const provider = resolveProvider(modelId)
 
-    if (!openRouterKey) {
+    const clientKey = (typeof apiKey === 'string' && apiKey.trim()) ? apiKey.trim() : ''
+    const upstreamKey =
+      clientKey ||
+      (provider === 'openai'
+        ? process.env.OPENAI_API_KEY
+        : process.env.OPENROUTER_API_KEY)
+
+    if (!upstreamKey) {
       return NextResponse.json(
-        { error: 'OpenRouter API key missing. Add one in Settings.' },
+        {
+          error:
+            provider === 'openai'
+              ? 'OpenAI API key missing. Add one in Settings.'
+              : 'OpenRouter API key missing. Add one in Settings.',
+        },
         { status: 401 }
       )
     }
-
-    const modelId = (typeof model === 'string' && model.trim()) ? model.trim() : DEFAULT_MODEL
 
     // Art style descriptions
     const artStyleDescriptions: { [key: string]: string } = {
@@ -148,6 +182,7 @@ export async function POST(request: NextRequest) {
     const layerRoleInstructions: Record<string, string> = {
       sky: `\n\nPARALLAX LAYER — SKY / BACK BACKGROUND (must tile horizontally):
 - This is the back-most layer of a parallax scene. It must be FULLY OPAQUE (no transparency).
+- The palette, time of day, weather, and mood come from the description above — match them. This layer only constrains the COMPOSITION (a sky band that tiles), not the scene's subject or atmosphere.
 - Composition: a wide, continuous sky and far-distance atmosphere only — no characters, no foreground objects, no mid-ground details. A subtle, level distant horizon line is fine.
 - HORIZONTALLY UNIFORM TONE — this is critical and non-negotiable, the image will be tiled horizontally:
   • Sky color/brightness/saturation must be IDENTICAL on the LEFT edge and the RIGHT edge of the frame, and identical at every X position in between.
@@ -157,17 +192,20 @@ export async function POST(request: NextRequest) {
 - Treat the frame as a slice of an endless horizon: a viewer sliding left or right by any amount must see the same overall sky tone, just with different cloud detail.
 - Even, ambient, omnidirectional lighting only. Designed to extend AND to repeat seamlessly on its left and right edges.`,
       far: `\n\nPARALLAX LAYER — FAR DISTANT (will be alpha-keyed):
-- Render ONLY far-distant silhouettes (distant mountains, far skyline, faint forest line) as solid shapes occupying the lower-middle of the frame.
+- The SUBJECT MATTER comes ENTIRELY from the description above — do NOT substitute your own subject. This layer only controls the DEPTH BAND and the keying, not what the scene is about.
+- Render ONLY the far-distance silhouettes of the scene described above (e.g. IF the description is a nature scene that might be distant mountains or a faint treeline; IF it is a city that might be a far skyline; follow the description) as solid shapes occupying the lower-middle of the frame.
 - Everywhere else MUST be a perfectly flat solid pure magenta color exactly ${KEY_COLOR_HEX} (R=255, G=0, B=255). The magenta will be removed by the client to produce transparency.
 - No gradient sky, no foreground, no mid-ground, no characters. The far silhouettes should be clearly separated from the magenta — minimize anti-alias halos.
 - Designed to extend seamlessly left/right; magenta background must remain pure ${KEY_COLOR_HEX} everywhere outside the silhouettes.`,
       mid: `\n\nPARALLAX LAYER — MID-GROUND (will be alpha-keyed):
-- Render ONLY mid-distance scene elements (mid-size trees, buildings, terrain features) sitting roughly in the middle band of the frame.
+- The SUBJECT MATTER comes ENTIRELY from the description above — do NOT substitute your own subject. This layer only controls the DEPTH BAND and the keying, not what the scene is about.
+- Render ONLY the mid-distance elements of the scene described above (whatever the description calls for at mid depth, e.g. mid-size trees, buildings, rock formations) sitting roughly in the middle band of the frame.
 - Everywhere else MUST be a perfectly flat solid pure magenta color exactly ${KEY_COLOR_HEX} (R=255, G=0, B=255). The magenta will be removed by the client to produce transparency.
 - No sky, no far background, no near foreground, no characters. Element edges should be crisp against the magenta.
 - Designed to extend seamlessly left/right; the magenta background must remain pure ${KEY_COLOR_HEX} everywhere outside the elements.`,
       near: `\n\nPARALLAX LAYER — NEAR FOREGROUND (will be alpha-keyed):
-- Render ONLY near foreground elements (near grass, foreground bushes, foreground rocks, near tree trunks) along the bottom of the frame.
+- The SUBJECT MATTER comes ENTIRELY from the description above — do NOT substitute your own subject. This layer only controls the DEPTH BAND and the keying, not what the scene is about.
+- Render ONLY the closest foreground elements of the scene described above (whatever the description calls for up close, e.g. near grass, bushes, rocks, near tree trunks) along the bottom of the frame.
 - Everywhere else MUST be a perfectly flat solid pure magenta color exactly ${KEY_COLOR_HEX} (R=255, G=0, B=255). The magenta will be removed by the client to produce transparency.
 - No sky, no mid-ground, no characters. Foreground elements should be crisp against the magenta with detailed silhouettes.
 - Designed to extend seamlessly left/right; the magenta background must remain pure ${KEY_COLOR_HEX} everywhere outside the elements.`,
@@ -1125,6 +1163,72 @@ ${
     ? '- STYLE REFERENCE: the attached image shows existing props from this world. Match their palette, lighting and rendering exactly, but make this a DIFFERENT decoration from the ones shown.\n'
     : ''
 }- NO pink / red-magenta inside the art (the client deletes pixels where R>200 AND G<80 AND B>200). Crisp edges, no pink fringe. No text, labels, or grid lines.`
+    } else if (snapMode === true) {
+      // Single standalone pixel-art ITEM (building / object) on its own magenta
+      // canvas. Generated one per call (never packed), then pixel-snapped +
+      // chroma-keyed by the client.
+      const subject =
+        typeof snapSubject === 'string' && snapSubject.trim()
+          ? snapSubject.trim().toLowerCase()
+          : 'object'
+      const SUBJECT = subject.toUpperCase()
+      const themeLine =
+        artStyle && artStyleDescriptions[artStyle]
+          ? `\nTHEME / PALETTE FLAVOR (apply to the pixel art, do NOT make it smooth): ${artStyleDescriptions[artStyle]}.`
+          : ''
+      const isSnapEdit =
+        typeof snapReviseImage === 'string' &&
+        snapReviseImage.startsWith('data:image/') &&
+        typeof snapReviseNotes === 'string' &&
+        !!snapReviseNotes.trim()
+
+      if (isSnapEdit) {
+        // EDIT MODE — the attached image is the item to revise.
+        fullPrompt = `You are EDITING an existing pixel-art ${SUBJECT} sprite. The attached image is the ${subject} to edit, shown on a flat pure magenta ${KEY_COLOR_HEX} background.
+
+APPLY ONLY THIS CHANGE: "${snapReviseNotes.trim()}"
+
+- Keep EVERYTHING ELSE IDENTICAL: the same ${subject}, same composition, same size and position in the frame, same palette, same pixel-art style and grid. Do not redraw, restyle, recolor, or move the rest of the ${subject} — change only what the instruction above asks for.
+- Stay CLEAN PIXEL ART: hard-edged pixels (about ~4×4 blocks on this ${width}px canvas), NO anti-aliasing, NO blur, NO smoothing, NO gradients, limited palette. Match the existing block grid.
+- The background outside the ${subject} MUST stay perfectly flat pure magenta ${KEY_COLOR_HEX} (R=255, G=0, B=255) so it keys cleanly to transparency. NO pink / red-magenta inside the art (the client deletes pixels where R>200 AND G<80 AND B>200).
+- Where you remove something, fill the gap with the correct background behind it (magenta if it was outside the ${subject}, or the matching ${subject} pixels if it was on it).
+- Return the COMPLETE edited ${subject} at exactly ${width}×${height} pixels — do not crop, zoom, or change the framing.${themeLine}`
+      } else {
+      const hasRef =
+        typeof snapRefImage === 'string' &&
+        snapRefImage.startsWith('data:image/')
+      const desc =
+        typeof snapDesc === 'string' && snapDesc.trim()
+          ? snapDesc.trim()
+          : `a single ${subject} that fits this world (your choice of kind)`
+      fullPrompt = `Paint a SINGLE standalone ${SUBJECT} as CLEAN PIXEL ART for a side-view 2D game, centered on a flat pure magenta ${KEY_COLOR_HEX} background. The output will be run through a pixel-snapper, so it MUST already be true, grid-aligned pixel art — not a smooth illustration.
+
+THE ${SUBJECT}: ${desc}.
+${(prompt || '').toString().trim() ? `\nWORLD / ART DIRECTION — the ${subject} belongs to this world: "${(prompt || '').toString().trim()}".\n` : ''}${themeLine}
+
+PIXEL-ART RENDERING — THIS IS CRITICAL (a smooth render gets destroyed by the snapper):
+- Render as TRUE pixel art on a CONSISTENT square grid: the ${subject}'s longest side should read as roughly 256 logical pixels, i.e. every art "pixel" is a crisp ~4×4 block of identical color on this ${width}px canvas. Keep that block size uniform across the whole image.
+- HARD-EDGED pixels only. NO anti-aliasing, NO blur, NO soft edges, NO smoothing, NO feathering. Every edge steps cleanly along the pixel grid.
+- NO smooth gradients. Use FLAT blocks of color; convey shading with a few discrete tone steps or ordered dithering, not continuous gradients.
+- A LIMITED palette (roughly 16–24 colors total). Reuse the same flat colors across the ${subject}.
+- Straight edges align to the pixel grid (no slightly-tilted or sub-pixel lines that would alias).
+
+COMPOSITION — FILL THE FRAME AS LARGE AS POSSIBLE:
+- EXACTLY ONE complete ${subject}, centered, drawn AS BIG AS IT CAN BE — it must fill about 92–98% of the frame. Scale it UP until it nearly touches all four edges: the top close to the TOP edge, the bottom close to the BOTTOM edge, and the widest part close to the LEFT and RIGHT edges. Leave only a thin flat magenta margin (just a few pixels) so nothing is cropped.
+- DO NOT draw the ${subject} small in the middle of a large empty magenta field. Wasted empty magenta around a small ${subject} is WRONG — zoom in / enlarge it so it occupies almost the entire canvas while staying fully inside the frame (nothing cut off by the edges).
+- Flat 2D side-view (elevation), NOT 3D, NOT isometric, NOT top-down. No perspective vanishing, no camera tilt.
+- The ${subject} stands on nothing — NO ground line, NO terrain, NO grass, NO surface, NO other items, NO scenery. It floats on flat magenta so it keys cleanly to transparency.
+${
+  hasRef
+    ? `\nSTYLE REFERENCE — the attached image defines this world's art direction (palette, materials, line quality, level of detail, rendering style). Match that look EXACTLY so this ${subject} clearly belongs to the same set. Borrow ONLY the style — paint the ${subject} described above, not a copy of the reference.\n`
+    : ''
+}
+ABSOLUTE RULES:
+1. FLAT PURE MAGENTA ${KEY_COLOR_HEX} (R=255, G=0, B=255) everywhere that is not the ${subject} — no gradient, no shading, no halo, no anti-alias bleed, no drop shadow.
+2. NO PINK / RED-MAGENTA inside the art. The client deletes any pixel where (R>200 AND G<80 AND B>200), so use colors that do NOT cross that threshold. Edges between the ${subject} and magenta must be crisp — NO intermediate pink transition.
+3. Even, ambient, omnidirectional lighting. No single hero light, no vignette, no cast shadow on the ground.
+4. NO text, NO labels, NO numbers, NO grid lines, NO borders, NO captions — only the ${subject} on magenta.`
+      }
     } else if (typeof layerRole === 'string' && layerRoleInstructions[layerRole]) {
       fullPrompt += layerRoleInstructions[layerRole]
     }
@@ -1141,9 +1245,59 @@ ${
       }
     }
 
+    // Parallax STYLE REFERENCE — a single source image whose look every layer
+    // should match (the "build all layers from one image" flow). We attach it
+    // and tell the model to borrow only its art direction, not its layout.
+    const hasLayerRef =
+      typeof layerRole === 'string' &&
+      typeof layerRefImage === 'string' &&
+      layerRefImage.startsWith('data:image/')
+
+    if (hasLayerRef) {
+      fullPrompt += `\n\nSTYLE REFERENCE IMAGE — the attached image defines this world's overall art direction: its color palette, lighting quality, level of detail, and rendering / art style. Match that look EXACTLY so this layer clearly belongs to the same world. Borrow ONLY the style, palette, and mood — do NOT copy the reference's composition, framing, or specific objects. Render only THIS layer's depth band (as described above) of that same world, keeping the magenta key / opacity rules above.`
+    }
+
     fullPrompt += `\n\nIMPORTANT: Create a high-quality, detailed image at exactly ${width}x${height} pixels. The image should be complete and cohesive.`
 
+    // Parallax layer REVISION — the user has an existing render for this layer
+    // and wants targeted changes. We attach that render and ask the model to
+    // edit it in place rather than invent a new composition, so everything the
+    // user already liked is preserved. This block is appended LAST so it is the
+    // strongest instruction the model sees.
+    const isParallaxRevise =
+      typeof layerRole === 'string' &&
+      typeof reviseImage === 'string' &&
+      reviseImage.startsWith('data:image/') &&
+      typeof reviseNotes === 'string' &&
+      !!reviseNotes.trim()
+
+    if (isParallaxRevise) {
+      fullPrompt += `\n\nREVISION MODE — CRITICAL: The ATTACHED IMAGE is your OWN previous render of this exact layer. Treat it as the starting point to EDIT, not a loose reference.
+- Keep the overall composition, palette, lighting, and art direction of the attached image. Preserve every element the user did NOT ask to change, in the same position and at the same scale.
+- Apply ONLY the following requested changes, then return the complete revised image:
+"${reviseNotes.trim()}"
+- Output at exactly ${width}×${height} pixels, identical to the attached image. Do NOT crop, zoom, reframe, or change the aspect ratio.${
+        layerRole !== 'sky'
+          ? `\n- This is an alpha-keyed layer: everywhere outside the actual scene elements MUST stay perfectly flat pure magenta ${KEY_COLOR_HEX} (R=255, G=0, B=255), exactly as in the attached image — do not fill the background with anything else.`
+          : `\n- This is the opaque sky layer: keep it fully opaque and horizontally uniform (no left-to-right gradient, no sun/moon/directional light) so it still tiles seamlessly.`
+      }`
+    }
+
     const messageContent: any[] = []
+    // Parallax revision: attach the previous layer render as the edit base.
+    if (isParallaxRevise) {
+      messageContent.push({
+        type: 'image_url',
+        image_url: { url: reviseImage },
+      })
+    }
+    // Parallax style reference: attach the source image to match its look.
+    if (hasLayerRef) {
+      messageContent.push({
+        type: 'image_url',
+        image_url: { url: layerRefImage },
+      })
+    }
     if (
       tileSheet === true &&
       typeof tileGuideImage === 'string' &&
@@ -1164,6 +1318,28 @@ ${
       messageContent.push({
         type: 'image_url',
         image_url: { url: propRefImage },
+      })
+    }
+    // Snap style reference — match the uploaded/derived look.
+    if (
+      snapMode === true &&
+      typeof snapRefImage === 'string' &&
+      snapRefImage.startsWith('data:image/')
+    ) {
+      messageContent.push({
+        type: 'image_url',
+        image_url: { url: snapRefImage },
+      })
+    }
+    // Snap EDIT base — the existing render the user is revising.
+    if (
+      snapMode === true &&
+      typeof snapReviseImage === 'string' &&
+      snapReviseImage.startsWith('data:image/')
+    ) {
+      messageContent.push({
+        type: 'image_url',
+        image_url: { url: snapReviseImage },
       })
     }
     // Sprite-sheet pass references, attached IN ORDER so the prompt's
@@ -1202,11 +1378,39 @@ ${
       text: fullPrompt,
     })
 
+    // OpenAI-direct path — call OpenAI's Images API instead of OpenRouter's
+    // chat-completions. Any reference images already collected in
+    // `messageContent` (revise base, style ref, tile guide, prop ref, sprite
+    // anchor / pose map) are forwarded as edit inputs.
+    if (provider === 'openai') {
+      const refImages = messageContent
+        .filter((p) => p.type === 'image_url' && p.image_url?.url)
+        .map((p) => p.image_url.url as string)
+
+      const result = await openaiGenerateImage({
+        apiKey: upstreamKey,
+        model: modelId,
+        prompt: fullPrompt,
+        width,
+        height,
+        refImages,
+      })
+
+      if (!result.ok) {
+        console.error('OpenAI image error:', result.error)
+        return NextResponse.json({ error: result.error }, { status: result.status })
+      }
+
+      // The Images API returns no text, so prop-name de-dup hints aren't
+      // available on this path; the client falls back to image-only de-dup.
+      return NextResponse.json({ imageUrl: result.imageUrl, names: [] })
+    }
+
     // Call OpenRouter API with image generation model
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${openRouterKey}`,
+        'Authorization': `Bearer ${upstreamKey}`,
         'Content-Type': 'application/json',
         'HTTP-Referer': request.headers.get('referer') || 'http://localhost:3000',
         'X-Title': 'AI Image Extender - Generator',

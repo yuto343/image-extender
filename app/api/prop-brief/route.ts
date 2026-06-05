@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { resolveProvider } from '@/app/lib/provider'
+import { openaiChatCompletion } from '@/app/lib/openaiServer'
 
 // ART DIRECTOR — call #1 of the two-call props pipeline.
 //
@@ -104,14 +106,23 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Missing biome prompt' }, { status: 400 })
     }
 
-    const openRouterKey =
-      typeof apiKey === 'string' && apiKey.trim()
-        ? apiKey.trim()
-        : process.env.OPENROUTER_API_KEY
+    const provider = resolveProvider(model)
+    const clientKey =
+      typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : ''
+    const upstreamKey =
+      clientKey ||
+      (provider === 'openai'
+        ? process.env.OPENAI_API_KEY
+        : process.env.OPENROUTER_API_KEY)
 
-    if (!openRouterKey) {
+    if (!upstreamKey) {
       return NextResponse.json(
-        { error: 'OpenRouter API key missing. Add one in Settings.' },
+        {
+          error:
+            provider === 'openai'
+              ? 'OpenAI API key missing. Add one in Settings.'
+              : 'OpenRouter API key missing. Add one in Settings.',
+        },
         { status: 401 }
       )
     }
@@ -157,36 +168,53 @@ Output STRICT JSON only — no prose, no markdown fences. Schema:
 
 Propose ${n} brand-new decoration props as strict JSON.`
 
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${openRouterKey}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': request.headers.get('referer') || 'http://localhost:3000',
-        'X-Title': 'AI Image Extender - Prop Art Director',
-      },
-      body: JSON.stringify({
-        model: modelId,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-        max_tokens: 900,
-        // High temperature: this is the CREATIVE step. We want it reaching for
-        // novel kinds, not playing it safe.
-        temperature: 1.0,
-      }),
-    })
+    const messages = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ]
 
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      return NextResponse.json(
-        { error: errorData.error?.message || 'Failed to generate prop brief' },
-        { status: response.status }
-      )
+    let data: any
+    if (provider === 'openai') {
+      const result = await openaiChatCompletion({
+        apiKey: upstreamKey,
+        messages,
+        maxTokens: 900,
+        temperature: 1.0,
+      })
+      if (!result.ok) {
+        return NextResponse.json({ error: result.error }, { status: result.status })
+      }
+      data = result.data
+    } else {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${upstreamKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': request.headers.get('referer') || 'http://localhost:3000',
+          'X-Title': 'AI Image Extender - Prop Art Director',
+        },
+        body: JSON.stringify({
+          model: modelId,
+          messages,
+          max_tokens: 900,
+          // High temperature: this is the CREATIVE step. We want it reaching for
+          // novel kinds, not playing it safe.
+          temperature: 1.0,
+        }),
+      })
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}))
+        return NextResponse.json(
+          { error: errorData.error?.message || 'Failed to generate prop brief' },
+          { status: response.status }
+        )
+      }
+
+      data = await response.json()
     }
 
-    const data = await response.json()
     const content = data.choices?.[0]?.message?.content
     const raw =
       typeof content === 'string'

@@ -39,6 +39,11 @@ export interface ParallaxLayer {
   /** Did this layer come from upload (vs generate/extend)? Used so we don't
    * re-key uploads automatically — uploads already have their own alpha. */
   fromUpload: boolean
+  /** The text-to-image prompt this layer was generated from, if any. Reused as
+   * the base prompt when revising the layer so the edit keeps the user's
+   * original subject matter instead of falling back to the role default. Null
+   * for uploaded or not-yet-generated layers. */
+  sourcePrompt: string | null
 }
 
 
@@ -168,6 +173,7 @@ export function createDefaultLayers(): ParallaxLayer[] {
     height: null,
     scrollSpeed: LAYER_ROLES[role].defaultSpeed,
     fromUpload: false,
+    sourcePrompt: null,
   }))
 }
 

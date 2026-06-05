@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icons } from '@/app/components/icons'
 import { ART_STYLE_GROUPS } from '@/app/lib/artStyles'
-import { MODELS, maskKey } from '@/app/lib/models'
+import { MODELS, maskKey, modelProvider } from '@/app/lib/models'
 
 export function SettingsDrawer({
   open,
@@ -14,6 +14,8 @@ export function SettingsDrawer({
   apiKey,
   onEditApiKey,
   onClearApiKey,
+  openaiApiKey,
+  setOpenaiApiKey,
   selectedModel,
   setSelectedModel,
 }: {
@@ -25,6 +27,8 @@ export function SettingsDrawer({
   apiKey: string
   onEditApiKey: () => void
   onClearApiKey: () => void
+  openaiApiKey: string
+  setOpenaiApiKey: (v: string) => void
   selectedModel: string
   setSelectedModel: (v: string) => void
 }) {
@@ -171,6 +175,34 @@ export function SettingsDrawer({
             </p>
           </Section>
 
+          <Section title="OpenAI key">
+            <OpenAiKeyField value={openaiApiKey} onChange={setOpenaiApiKey} />
+            <p className="mt-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+              Used only by{' '}
+              <code className="font-mono">openai-direct/*</code> models (calls
+              OpenAI&apos;s API directly). Stored only in this browser. Get one
+              at{' '}
+              <a
+                href="https://platform.openai.com/api-keys"
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ color: 'var(--accent)' }}
+              >
+                platform.openai.com/api-keys
+              </a>
+              {modelProvider(selectedModel) === 'openai' && !openaiApiKey ? (
+                <>
+                  {' '}
+                  <span style={{ color: 'var(--accent)' }}>
+                    — required for the selected model.
+                  </span>
+                </>
+              ) : (
+                '.'
+              )}
+            </p>
+          </Section>
+
           <Section title="Tools">
             <button
               onClick={() => {
@@ -214,6 +246,86 @@ export function SettingsDrawer({
         </div>
       </aside>
     </>
+  )
+}
+
+
+/**
+ * Inline editor for the OpenAI key. Unlike the OpenRouter key (which has its
+ * own first-run modal), this one lives entirely in Settings as a reveal/clear
+ * text field — it's an optional, secondary credential.
+ */
+function OpenAiKeyField({
+  value,
+  onChange,
+}: {
+  value: string
+  onChange: (v: string) => void
+}) {
+  // `editing` (NOT `value`) decides whether we show the input. Using `value`
+  // here was a bug: the field flipped to the masked chip on the FIRST keystroke
+  // (value became truthy), so only one character was ever captured and OpenAI
+  // rejected the truncated key with a 401. We only collapse to the chip when a
+  // key is present AND the user is not actively editing.
+  const [editing, setEditing] = useState(false)
+  if (value && !editing) {
+    return (
+      <div
+        className="flex items-center gap-3 rounded-[var(--radius-sm)] p-3"
+        style={{ background: 'var(--surface)', border: '1px solid var(--border)' }}
+      >
+        <div
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded"
+          style={{ background: 'var(--accent-bg)', color: 'var(--accent)' }}
+        >
+          <Icons.Key size={14} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[12px] font-medium">Key saved locally</div>
+          <div
+            className="truncate font-mono text-[11px]"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {maskKey(value)}
+          </div>
+        </div>
+        <button
+          onClick={() => setEditing(true)}
+          className="icon-btn"
+          aria-label="Edit key"
+          title="Edit key"
+        >
+          <Icons.Settings size={14} />
+        </button>
+        <button
+          onClick={() => onChange('')}
+          className="icon-btn"
+          aria-label="Remove key"
+          title="Remove key"
+        >
+          <Icons.Trash size={14} />
+        </button>
+      </div>
+    )
+  }
+  return (
+    <input
+      type="text"
+      autoComplete="off"
+      spellCheck={false}
+      autoFocus={editing}
+      value={value}
+      onChange={(e) => onChange(e.target.value.trim())}
+      onFocus={() => setEditing(true)}
+      onBlur={() => setEditing(false)}
+      placeholder="sk-..."
+      className="w-full rounded-[var(--radius-sm)] px-3 py-2 font-mono text-[13px] outline-none"
+      style={{
+        background: 'var(--surface)',
+        border: '1px solid var(--border)',
+        color: 'var(--text-primary)',
+      }}
+    />
   )
 }
 
@@ -303,11 +415,16 @@ export function GenerateModal({
   sceneBriefLoading,
   showSceneBrief,
   layerLabel,
+  promptPlaceholder,
 }: {
   open: boolean
   onClose: () => void
   prompt: string
   setPrompt: (v: string) => void
+  /** Hint shown when the description field is empty. For parallax layers this
+   * is the role's example prompt, so an empty field clearly means "use the
+   * example" rather than masquerading the example as the user's own text. */
+  promptPlaceholder?: string
   width: number
   setWidth: (v: number) => void
   height: number
@@ -420,11 +537,23 @@ export function GenerateModal({
             <textarea
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="e.g. A wide mountain valley at golden hour, with a winding river through pine forest"
+              placeholder={
+                promptPlaceholder ??
+                'e.g. A wide mountain valley at golden hour, with a winding river through pine forest'
+              }
               rows={3}
               className="field resize-none"
               autoFocus
             />
+            {promptPlaceholder && (
+              <p
+                className="mt-1.5 text-[11px] leading-snug"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Leave blank to use the suggested {layerLabel ?? 'layer'} example
+                shown above.
+              </p>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -542,13 +671,13 @@ export function ApiKeyModal({
   }, [open, initialValue])
 
   useEffect(() => {
-    if (!open || required) return
+    if (!open) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, required, onClose])
+  }, [open, onClose])
 
   if (!open) return null
 
@@ -560,9 +689,7 @@ export function ApiKeyModal({
       <div
         className="absolute inset-0"
         style={{ background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(6px)' }}
-        onClick={() => {
-          if (!required) onClose()
-        }}
+        onClick={onClose}
       />
       <div
         className="anim-slide-up relative w-full max-w-md rounded-[var(--radius-lg)] p-6"
@@ -587,11 +714,9 @@ export function ApiKeyModal({
               Required to generate or extend images.
             </p>
           </div>
-          {!required && (
-            <button onClick={onClose} className="icon-btn" aria-label="Close">
-              <Icons.X size={16} />
-            </button>
-          )}
+          <button onClick={onClose} className="icon-btn" aria-label="Close">
+            <Icons.X size={16} />
+          </button>
         </div>
 
         <div className="mb-4">

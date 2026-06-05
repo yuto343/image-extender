@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { SnapStudio } from '@/app/components/SnapStudio'
 import { CommandBar } from '@/app/components/CommandBar'
 import { EmptyState } from '@/app/components/EmptyState'
 import { ApiKeyModal, ErrorToast, GenerateModal, SettingsDrawer, Toggle } from '@/app/components/Modals'
@@ -11,11 +12,13 @@ import { TileStudio } from '@/app/components/TileStudio'
 import { TopBar } from '@/app/components/TopBar'
 import { ResultActions, VariantSelector } from '@/app/components/VariantSelector'
 import { Workspace } from '@/app/components/Workspace'
-import { Candidate, Direction, EXTENSION_PERCENT, Mode, STORAGE_KEY, STORAGE_MODE, STORAGE_MODEL } from '@/app/lib/app'
+import { Candidate, Direction, EXTENSION_PERCENT, Mode, STORAGE_KEY, STORAGE_MODE, STORAGE_MODEL, STORAGE_OPENAI_KEY } from '@/app/lib/app'
 import { findStyleLabel } from '@/app/lib/artStyles'
-import { DEFAULT_MODEL, MODELS, getModelConfig, skipsArtDirectorReview } from '@/app/lib/models'
+import { DEFAULT_MODEL, MODELS, getModelConfig, modelProvider, skipsArtDirectorReview } from '@/app/lib/models'
 import { LAYER_ORDER, LAYER_ROLES, LayerRole, PARALLAX_MAX_AUTO_STEPS, ParallaxLayer, WORKFLOW_ORDER, createDefaultLayers, getRecommendedLayerIndex, getWorkflowPrerequisite } from '@/app/lib/parallax'
 import { PROP_BATCH, PROP_BATCH_COLS, PROP_BATCH_H, PROP_BATCH_ROWS, PROP_BATCH_W, PROP_TILE_SIZE, PropItem, nextPropId, propAtlasLayout, resolvePropNames } from '@/app/lib/props'
+import { BUILDING_CONFIG, OBJECT_CONFIG } from '@/app/lib/snap'
+import { useSnapStudio } from '@/app/hooks/useSnapStudio'
 import { SPRITE_ANIMATIONS, SPRITE_FRAME_COUNT, SPRITE_FRAME_SIZE, SPRITE_GRID_COLS, SPRITE_GRID_ROWS, SPRITE_SHEET_H, SPRITE_SHEET_W, SPRITE_STRIP_H, SPRITE_STRIP_W, SpriteAnimType, SpriteFrame, SpriteSheet, createEmptySpriteSheet } from '@/app/lib/sprite'
 import { BODY_PLANS, BodyPlan, isAirborneAnim } from '@/app/lib/bodyPlans'
 import { CORNER_GRAFTS, ENABLE_CORNER_RECONCILE, TILESET_ATLAS_EXTRUDE_PX, TILESET_BY_ROLE, TILESET_COLS, TILESET_PADDED_SHEET_H, TILESET_PADDED_SHEET_W, TILESET_PADDED_STRIDE, TILESET_ROWS, TILESET_SHEET_H, TILESET_SHEET_W, TILESET_SLOTS, TILESET_TILE_SIZE, TILE_TEMPLATE_CELL, TILE_TEMPLATE_COLS, TILE_TEMPLATE_H, TILE_TEMPLATE_MASK, TILE_TEMPLATE_ROWS, TILE_TEMPLATE_SAMPLES, TILE_TEMPLATE_W, TileSetRole, TileSetSlot, alignAiOutputToTemplate, applyFeatheredRoleMask, buildTileSheetGuideDataUrl, createEmptyTileSet, rebuildCornerTile, reconcileAllCorners, templateRoleForCell } from '@/app/lib/tileset'
@@ -89,6 +92,11 @@ export default function Home() {
    * existing project palette/lighting/style. */
   const [sceneBrief, setSceneBrief] = useState('')
   const [sceneBriefLoading, setSceneBriefLoading] = useState(false)
+  // Parallax layer revision (image-to-image edit of the active layer).
+  const [reviseLoading, setReviseLoading] = useState(false)
+  // Batch "build all layers from one reference image" progress.
+  const [buildingScene, setBuildingScene] = useState(false)
+  const [buildSceneMsg, setBuildSceneMsg] = useState<string | null>(null)
 
   // Tile-set state. A 13-slot autotile set for 2D platformer tile-maps:
   // body + 4 edges + 4 outer corners + 4 inner corners. Each non-body tile
@@ -111,6 +119,7 @@ export default function Home() {
   const [propSetGenerating, setPropSetGenerating] = useState(false)
   const [propProgressMsg, setPropProgressMsg] = useState<string | null>(null)
   const propStopRef = useRef(false)
+
 
   // Sprite-animation state. One sheet at a time (the active animation type).
   // Switching animation chips creates a fresh empty sheet so each animation
@@ -191,23 +200,50 @@ export default function Home() {
   // BYOK: API key + model are persisted to localStorage. We start in a
   // "hydrating" state so we don't flash the modal before reading storage.
   const [apiKey, setApiKey] = useState('')
+  // Separate key for OpenAI-direct models (gpt-image-2 etc.). The model's
+  // provider decides which key actually gets sent on each request.
+  const [openaiApiKey, setOpenaiApiKey] = useState('')
   const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_MODEL)
+  const provider = modelProvider(selectedModel)
+  const activeKey = provider === 'openai' ? openaiApiKey : apiKey
   const skipArtDirectorReview = skipsArtDirectorReview(selectedModel)
   const [hydrated, setHydrated] = useState(false)
   const [showApiKeyModal, setShowApiKeyModal] = useState(false)
   // Required-mode means the user can't dismiss the modal (first run, no key
   // anywhere). Optional-mode is used when editing an existing key from settings.
   const [apiKeyRequired, setApiKeyRequired] = useState(false)
+  // Which provider keys the SERVER has via env (.env.local). Booleans only.
+  // Lets a server-side key satisfy generation without a browser-entered key.
+  const [serverEnv, setServerEnv] = useState<{ openrouter: boolean; openai: boolean }>({
+    openrouter: false,
+    openai: false,
+  })
 
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   // Hydrate from localStorage on mount, and decide whether to show the modal.
   useEffect(() => {
+    let cancelled = false
+    // Ask the server which provider keys it has via env (.env.local). A
+    // server-side OpenRouter key means we shouldn't force the first-run modal.
+    const fetchEnv = fetch('/api/env-status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) =>
+        d && typeof d === 'object'
+          ? { openrouter: !!d.openrouter, openai: !!d.openai }
+          : { openrouter: false, openai: false }
+      )
+      .catch(() => ({ openrouter: false, openai: false }))
+
+    let clientKey = ''
     try {
       const k = localStorage.getItem(STORAGE_KEY) || ''
+      const ok = localStorage.getItem(STORAGE_OPENAI_KEY) || ''
       const m = localStorage.getItem(STORAGE_MODEL) || ''
       const savedMode = localStorage.getItem(STORAGE_MODE) || ''
+      clientKey = k
       setApiKey(k)
+      setOpenaiApiKey(ok)
       if (m && MODELS.some((mm) => mm.value === m)) {
         setSelectedModel(m)
       }
@@ -216,20 +252,31 @@ export default function Home() {
         savedMode === 'extender' ||
         savedMode === 'tile' ||
         savedMode === 'sprite' ||
-        savedMode === 'props'
+        savedMode === 'props' ||
+        savedMode === 'building' ||
+        savedMode === 'object'
       ) {
         setModeState(savedMode)
       }
-      if (!k) {
+    } catch {
+      // localStorage unavailable (private mode, etc.) — treat as no client key.
+      clientKey = ''
+    }
+
+    // Only force the modal once we know the server's env state: a client key
+    // OR a server-side OpenRouter key is enough to let the user proceed.
+    fetchEnv.then((env) => {
+      if (cancelled) return
+      setServerEnv(env)
+      if (!clientKey && !env.openrouter) {
         setApiKeyRequired(true)
         setShowApiKeyModal(true)
       }
-    } catch {
-      // localStorage unavailable (private mode, etc.) — show modal anyway.
-      setApiKeyRequired(true)
-      setShowApiKeyModal(true)
-    } finally {
       setHydrated(true)
+    })
+
+    return () => {
+      cancelled = true
     }
   }, [])
 
@@ -249,6 +296,14 @@ export default function Home() {
       else localStorage.removeItem(STORAGE_KEY)
     } catch {}
   }, [apiKey, hydrated])
+
+  useEffect(() => {
+    if (!hydrated) return
+    try {
+      if (openaiApiKey) localStorage.setItem(STORAGE_OPENAI_KEY, openaiApiKey)
+      else localStorage.removeItem(STORAGE_OPENAI_KEY)
+    } catch {}
+  }, [openaiApiKey, hydrated])
 
   useEffect(() => {
     if (!hydrated) return
@@ -279,9 +334,16 @@ export default function Home() {
   }
 
   const ensureCanGenerate = (): boolean => {
-    // If no key and we're in required mode, re-open the modal instead of
-    // making a request that would fail with 401.
-    if (!apiKey && apiKeyRequired) {
+    // OpenAI-direct models need an OpenAI key — either entered in the browser
+    // or present server-side via env. Otherwise send the user to Settings.
+    if (provider === 'openai' && !openaiApiKey && !serverEnv.openai) {
+      setShowSettings(true)
+      return false
+    }
+    // OpenRouter models need an OpenRouter key — browser-entered or server env.
+    // If neither exists, open the modal instead of a request that 401s.
+    if (provider === 'openrouter' && !apiKey && !serverEnv.openrouter) {
+      setApiKeyRequired(true)
       setShowApiKeyModal(true)
       return false
     }
@@ -327,6 +389,7 @@ export default function Home() {
               width: null,
               height: null,
               fromUpload: false,
+              sourcePrompt: null,
             }
           : l
       )
@@ -340,7 +403,17 @@ export default function Home() {
    * trusted to already have correct alpha and bypass the keying pass.
    */
   const applyImageToActiveLayer = useCallback(
-    async (imageUrl: string, options: { fromUpload: boolean }) => {
+    async (
+      imageUrl: string,
+      options: {
+        fromUpload: boolean
+        advance?: boolean
+        /** Prompt this image was generated from. Stored on the layer so a
+         * later revise reuses it. Pass `null` to clear (uploads), or omit to
+         * leave the existing stored prompt untouched (revisions). */
+        sourcePrompt?: string | null
+      }
+    ) => {
       const layer = parallaxLayers[parallaxActiveIdx]
       if (!layer) return
       const isKeyed = !LAYER_ROLES[layer.role].isOpaque
@@ -362,9 +435,17 @@ export default function Home() {
         width: dims.width,
         height: dims.height,
         fromUpload: options.fromUpload,
+        // Only touch sourcePrompt when the caller provided one (generation /
+        // upload). Omitting it (revisions) preserves the existing prompt.
+        ...(options.sourcePrompt !== undefined
+          ? { sourcePrompt: options.sourcePrompt }
+          : {}),
       })
       // Nudge workflow: after filling a layer, jump to the next empty one
       // in front→back order so users naturally build Near → Mid → Far → Sky.
+      // Revisions pass advance:false so the user stays on the layer they're
+      // iterating on instead of being bounced to the next empty one.
+      if (options.advance === false) return
       const updatedLayers = parallaxLayers.map((l, i) =>
         i === parallaxActiveIdx
           ? {
@@ -383,6 +464,49 @@ export default function Home() {
       }
     },
     [parallaxLayers, parallaxActiveIdx, patchActiveLayer]
+  )
+
+  /**
+   * Apply a generated/uploaded image to a SPECIFIC layer by index. Used by the
+   * batch "build all layers from one image" flow, which writes into layers
+   * other than the active one. Same keying logic as applyImageToActiveLayer but
+   * index-targeted and without the workflow auto-advance.
+   */
+  const applyImageToLayerIdx = useCallback(
+    async (
+      idx: number,
+      imageUrl: string,
+      options: { fromUpload: boolean; sourcePrompt?: string | null }
+    ) => {
+      const role = LAYER_ORDER[idx]
+      if (!role) return
+      const isKeyed = !LAYER_ROLES[role].isOpaque
+      const dims = await getImageDimensions(imageUrl)
+      let displayImage = imageUrl
+      let rawImage: string | null = imageUrl
+      if (isKeyed && !options.fromUpload) {
+        displayImage = await chromaKeyToAlpha(imageUrl)
+        rawImage = imageUrl
+      }
+      setParallaxLayers((prev) =>
+        prev.map((l, i) =>
+          i === idx
+            ? {
+                ...l,
+                imageUrl: displayImage,
+                rawImageUrl: rawImage,
+                width: dims.width,
+                height: dims.height,
+                fromUpload: options.fromUpload,
+                ...(options.sourcePrompt !== undefined
+                  ? { sourcePrompt: options.sourcePrompt }
+                  : {}),
+              }
+            : l
+        )
+      )
+    },
+    []
   )
 
   // Mirror the active parallax layer's dimensions into the legacy
@@ -471,7 +595,10 @@ export default function Home() {
           // Parallax uploads target the active layer, not the global image.
           // We trust user-supplied alpha (PNG with transparency works as-is).
           try {
-            await applyImageToActiveLayer(dataUrl, { fromUpload: true })
+            await applyImageToActiveLayer(dataUrl, {
+              fromUpload: true,
+              sourcePrompt: null,
+            })
             setOriginalFileName(file.name)
             setError(null)
           } catch (err) {
@@ -519,7 +646,7 @@ export default function Home() {
           body: JSON.stringify({
             anchorPrompt: anchorPrompt.trim(),
             artStyle: artStyle !== 'none' ? artStyle : undefined,
-            apiKey: apiKey || undefined,
+            apiKey: activeKey || undefined,
             model: selectedModel,
           }),
         })
@@ -541,7 +668,15 @@ export default function Home() {
   )
 
   const handleGenerateImage = async () => {
-    if (!generatePrompt.trim()) {
+    const layerRole =
+      mode === 'parallax' ? activeLayer?.role : undefined
+    // In parallax mode an empty field is allowed — it falls back to the
+    // layer's example prompt (which the field shows as a placeholder). In
+    // other modes a description is still required.
+    const effectivePrompt =
+      generatePrompt.trim() ||
+      (layerRole ? LAYER_ROLES[layerRole].defaultPrompt : '')
+    if (!effectivePrompt.trim()) {
       setError('Please describe the image you want to generate.')
       return
     }
@@ -549,17 +684,15 @@ export default function Home() {
     setGenerating(true)
     setError(null)
     try {
-      const layerRole =
-        mode === 'parallax' ? activeLayer?.role : undefined
       const response = await fetch('/api/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          prompt: generatePrompt,
+          prompt: effectivePrompt,
           width: generateWidth,
           height: generateHeight,
           artStyle: artStyle !== 'none' ? artStyle : undefined,
-          apiKey: apiKey || undefined,
+          apiKey: activeKey || undefined,
           model: selectedModel,
           layerRole,
           sceneBrief:
@@ -580,10 +713,14 @@ export default function Home() {
         throw new Error(data.error || 'Failed to generate image')
       }
       if (!data.imageUrl) throw new Error('No image returned from API')
-      const anchorPromptUsed = generatePrompt.trim()
+      const anchorPromptUsed = effectivePrompt.trim()
       if (mode === 'parallax') {
         // Route into the active layer (with chroma-keying for non-sky roles).
-        await applyImageToActiveLayer(data.imageUrl, { fromUpload: false })
+        // Remember the prompt so a later revise reuses the user's own subject.
+        await applyImageToActiveLayer(data.imageUrl, {
+          fromUpload: false,
+          sourcePrompt: effectivePrompt,
+        })
         setOriginalFileName(`parallax_${activeLayer?.role ?? 'layer'}.png`)
         if (layerRole === WORKFLOW_ORDER[0] && anchorPromptUsed) {
           void deriveSceneBrief(anchorPromptUsed)
@@ -599,6 +736,184 @@ export default function Home() {
       setGenerating(false)
     }
   }
+
+  /**
+   * Revise the active parallax layer in place: feed its current render back to
+   * the model as an edit base, plus a free-text instruction describing what to
+   * change. Keeps the layer's dimensions, art direction, and (for keyed layers)
+   * the magenta key intact, and stays on the same layer afterwards.
+   */
+  const handleReviseLayer = async (notes: string) => {
+    const trimmed = notes.trim()
+    if (!trimmed) return
+    const layer = parallaxLayers[parallaxActiveIdx]
+    if (!layer || !layer.imageUrl) return
+    if (!ensureCanGenerate()) return
+    // Keyed layers feed the raw magenta version back to the model (it reads the
+    // key more reliably than alpha); the opaque sky feeds its image directly.
+    const base = layer.rawImageUrl || layer.imageUrl
+    // Reuse the prompt the layer was generated from so the edit keeps the
+    // user's original subject matter, not the generic role example. Falls back
+    // to the role default for uploaded layers (which have no source prompt).
+    const basePrompt =
+      layer.sourcePrompt?.trim() || LAYER_ROLES[layer.role].defaultPrompt
+    setReviseLoading(true)
+    setError(null)
+    try {
+      const response = await fetch('/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: basePrompt,
+          width: layer.width ?? generateWidth,
+          height: layer.height ?? generateHeight,
+          artStyle: artStyle !== 'none' ? artStyle : undefined,
+          apiKey: activeKey || undefined,
+          model: selectedModel,
+          layerRole: layer.role,
+          sceneBrief:
+            layer.role !== WORKFLOW_ORDER[0] && sceneBrief.trim()
+              ? sceneBrief.trim()
+              : undefined,
+          reviseImage: base,
+          reviseNotes: trimmed,
+        }),
+      })
+      const data = await response.json()
+      if (!response.ok) {
+        if (response.status === 401) {
+          setApiKeyRequired(true)
+          setShowApiKeyModal(true)
+        }
+        throw new Error(data.error || 'Failed to revise layer')
+      }
+      if (!data.imageUrl) throw new Error('No image returned from API')
+      await applyImageToActiveLayer(data.imageUrl, {
+        fromUpload: false,
+        advance: false,
+      })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revise layer')
+    } finally {
+      setReviseLoading(false)
+    }
+  }
+
+  /**
+   * One-shot scene builder: from a single reference image, derive a shared art
+   * direction (scene brief) and generate ALL four parallax layers (Near → Mid
+   * → Far → Sky) matching that image's palette, lighting, and mood. Each layer
+   * is generated with the reference attached as a style reference and routed
+   * into its slot with the usual chroma-keying.
+   */
+  const handleBuildLayersFromImage = useCallback(
+    async (file: File) => {
+      if (!file.type.startsWith('image/')) {
+        setError('Please choose an image file.')
+        return
+      }
+      if (!ensureCanGenerate()) return
+      let refImage: string
+      try {
+        refImage = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = (e) => resolve(e.target?.result as string)
+          reader.onerror = () => reject(new Error('Failed to read image'))
+          reader.readAsDataURL(file)
+        })
+      } catch {
+        setError('Failed to read the image.')
+        return
+      }
+
+      setBuildingScene(true)
+      setError(null)
+      try {
+        // 1. Derive the shared art direction from the reference image.
+        setBuildSceneMsg('Reading the reference image…')
+        let brief = ''
+        const briefRes = await fetch('/api/scene-brief', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            anchorImage: refImage,
+            artStyle: artStyle !== 'none' ? artStyle : undefined,
+            apiKey: activeKey || undefined,
+            model: selectedModel,
+          }),
+        })
+        const briefData = await briefRes.json().catch(() => ({}))
+        if (briefRes.status === 401) {
+          setApiKeyRequired(true)
+          setShowApiKeyModal(true)
+          throw new Error(briefData.error || 'OpenRouter API key required')
+        }
+        if (briefRes.ok && typeof briefData.sceneBrief === 'string') {
+          brief = briefData.sceneBrief.trim()
+          if (brief) setSceneBrief(brief)
+        }
+        // If the brief couldn't be derived, do NOT fall back to the role's
+        // generic example prompt (grass/mountains/etc.) — that would drag the
+        // output toward foliage regardless of the reference. Instead defer
+        // entirely to the attached reference image.
+        const fallbackPrompt =
+          'Recreate the world, setting, subject matter, palette, lighting, and art style shown in the attached reference image.'
+
+        // 2. Generate every layer, matching the reference image's look.
+        for (const role of WORKFLOW_ORDER) {
+          const idx = LAYER_ORDER.indexOf(role)
+          if (idx < 0) continue
+          const spec = LAYER_ROLES[role]
+          setBuildSceneMsg(`Painting ${spec.short} layer…`)
+          const layerPrompt = brief || fallbackPrompt
+          const res = await fetch('/api/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              prompt: layerPrompt,
+              width: spec.defaultWidth,
+              height: spec.defaultHeight,
+              artStyle: artStyle !== 'none' ? artStyle : undefined,
+              apiKey: activeKey || undefined,
+              model: selectedModel,
+              layerRole: role,
+              sceneBrief:
+                role !== WORKFLOW_ORDER[0] && brief ? brief : undefined,
+              layerRefImage: refImage,
+            }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) {
+            if (res.status === 401) {
+              setApiKeyRequired(true)
+              setShowApiKeyModal(true)
+            }
+            throw new Error(
+              data.error || `Failed to generate the ${spec.short} layer`
+            )
+          }
+          if (!data.imageUrl) {
+            throw new Error(`No image returned for the ${spec.short} layer`)
+          }
+          await applyImageToLayerIdx(idx, data.imageUrl, {
+            fromUpload: false,
+            sourcePrompt: layerPrompt,
+          })
+        }
+        setOriginalFileName('parallax_scene.png')
+        // Land on the front (Near) layer so the user can start refining.
+        setParallaxActiveIdx(LAYER_ORDER.indexOf(WORKFLOW_ORDER[0]))
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : 'Failed to build layers'
+        )
+      } finally {
+        setBuildingScene(false)
+        setBuildSceneMsg(null)
+      }
+    },
+    [apiKey, artStyle, selectedModel, applyImageToLayerIdx]
+  )
 
   // ── Extend ─────────────────────────────────────────────────────────────────
 
@@ -636,7 +951,7 @@ export default function Home() {
             extensionAmount: EXTENSION_PERCENT,
             customPrompt: promptText.trim() || undefined,
             artStyle: style !== 'none' ? style : undefined,
-            apiKey: apiKey || undefined,
+            apiKey: activeKey || undefined,
             model: selectedModel,
             layerRole,
             sceneBrief:
@@ -1092,7 +1407,7 @@ export default function Home() {
           width: TILESET_TILE_SIZE,
           height: TILESET_TILE_SIZE,
           artStyle: artStyle !== 'none' ? artStyle : undefined,
-          apiKey: apiKey || undefined,
+          apiKey: activeKey || undefined,
           model: selectedModel,
           tileMode: true,
           tileRole: role,
@@ -1291,7 +1606,7 @@ export default function Home() {
         body: JSON.stringify({
           prompt: tilePrompt,
           sceneBrief: sceneBrief.trim() ? sceneBrief.trim() : undefined,
-          apiKey: apiKey || undefined,
+          apiKey: activeKey || undefined,
           previewImage,
           sheetImage: sheetImage || undefined,
         }),
@@ -1347,7 +1662,7 @@ export default function Home() {
           width: TILE_TEMPLATE_W,
           height: TILE_TEMPLATE_H,
           artStyle: artStyle !== 'none' ? artStyle : undefined,
-          apiKey: apiKey || undefined,
+          apiKey: activeKey || undefined,
           model: selectedModel,
           tileSheet: true,
           tileGuideImage,
@@ -1910,7 +2225,7 @@ export default function Home() {
           prompt: propPrompt,
           sceneBrief: sceneBrief.trim() ? sceneBrief.trim() : undefined,
           artStyle: artStyle !== 'none' ? artStyle : undefined,
-          apiKey: apiKey || undefined,
+          apiKey: activeKey || undefined,
           count,
           existing: propCategoriesOf(items),
         }),
@@ -2042,7 +2357,7 @@ export default function Home() {
           width: PROP_BATCH_W,
           height: PROP_BATCH_H,
           artStyle: artStyle !== 'none' ? artStyle : undefined,
-          apiKey: apiKey || undefined,
+          apiKey: activeKey || undefined,
           model: selectedModel,
           propSheet: true,
           propCols: PROP_BATCH_COLS,
@@ -2166,7 +2481,7 @@ export default function Home() {
           width: PROP_TILE_SIZE,
           height: PROP_TILE_SIZE,
           artStyle: artStyle !== 'none' ? artStyle : undefined,
-          apiKey: apiKey || undefined,
+          apiKey: activeKey || undefined,
           model: selectedModel,
           propMode: true,
           propRole: idea?.description,
@@ -2289,6 +2604,26 @@ export default function Home() {
     }
   }
 
+
+  // ── Snap libraries (Buildings / Objects) ──────────────────────────────────
+  // Both share one pipeline (art-director brief → per-item generate →
+  // pixel-snap → chroma-key) via the useSnapStudio hook; only the subject,
+  // prompts, and presets differ between the two configs.
+  const snapDeps = {
+    getActiveKey: () => activeKey,
+    model: selectedModel,
+    sceneBrief,
+    debugMode,
+    setError,
+    onUnauthorized: () => {
+      setApiKeyRequired(true)
+      setShowApiKeyModal(true)
+    },
+    ensureCanGenerate,
+  }
+  const buildings = useSnapStudio(BUILDING_CONFIG, snapDeps)
+  const objects = useSnapStudio(OBJECT_CONFIG, snapDeps)
+
   // ── Sprite-animation mode handlers ────────────────────────────────────────
 
   /** Switch the active sprite animation. Replaces the current sheet with a
@@ -2347,7 +2682,7 @@ export default function Home() {
         width: SPRITE_FRAME_SIZE,
         height: SPRITE_FRAME_SIZE,
         artStyle: artStyle !== 'none' ? artStyle : undefined,
-        apiKey: apiKey || undefined,
+        apiKey: activeKey || undefined,
         model: selectedModel,
         spriteAnchor: true,
         spriteBodyPlan,
@@ -2408,7 +2743,7 @@ export default function Home() {
         width: SPRITE_SHEET_W,
         height: SPRITE_SHEET_H,
         artStyle: artStyle !== 'none' ? artStyle : undefined,
-        apiKey: apiKey || undefined,
+        apiKey: activeKey || undefined,
         model: selectedModel,
         spriteSheet: true,
         spriteAnim,
@@ -2562,7 +2897,7 @@ export default function Home() {
           anim: spriteAnim,
           bodyPlan: spriteBodyPlan,
           sceneBrief: sceneBrief.trim() ? sceneBrief.trim() : undefined,
-          apiKey: apiKey || undefined,
+          apiKey: activeKey || undefined,
           sheetImage,
           anchorImage: anchorImage || undefined,
         }),
@@ -3456,9 +3791,10 @@ export default function Home() {
         setGenerateWidth(spec.defaultWidth)
         setGenerateHeight(spec.defaultHeight)
       }
-      if (!generatePrompt.trim()) {
-        setGeneratePrompt(spec.defaultPrompt)
-      }
+      // Note: we intentionally do NOT prefill the editable field with the
+      // role's example prompt. The example is shown as a placeholder instead
+      // (see GenerateModal), so what's in the field is always the user's own
+      // text — and an empty field falls back to the role default server-side.
     }
     setShowGenerateModal(true)
   }
@@ -3756,6 +4092,8 @@ export default function Home() {
   const isTile = mode === 'tile'
   const isSprite = mode === 'sprite'
   const isProps = mode === 'props'
+  const isBuilding = mode === 'building'
+  const isObject = mode === 'object'
 
   const variantSelectorEl =
     isResult && variantCount > 1 ? (
@@ -3818,9 +4156,13 @@ export default function Home() {
               ? tileSet.some((s) => s.hasImage)
               : isProps
                 ? propItems.some((p) => !!p.imageUrl)
-                : isSprite
-                  ? spriteSheet.frames.some((f) => !!f.imageUrl)
-                  : !!selectedImage
+                : isBuilding
+                  ? buildings.items.some((b) => !!b.imageUrl)
+                  : isObject
+                    ? objects.items.some((b) => !!b.imageUrl)
+                    : isSprite
+                    ? spriteSheet.frames.some((f) => !!f.imageUrl)
+                    : !!selectedImage
         }
         mode={mode}
         setMode={setMode}
@@ -3849,6 +4191,10 @@ export default function Home() {
           onDownloadSheet={handleDownloadPropSheet}
           onDownloadZip={handleDownloadPropZip}
         />
+      ) : isBuilding ? (
+        <SnapStudio studio={buildings} />
+      ) : isObject ? (
+        <SnapStudio studio={objects} />
       ) : isSprite ? (
         <SpriteStudio
           sheet={spriteSheet}
@@ -3930,6 +4276,11 @@ export default function Home() {
           onPickFile={() => fileInputRef.current?.click()}
           onGenerate={openGenerateModal}
           onDropFile={handleFile}
+          onReviseLayer={handleReviseLayer}
+          reviseLoading={reviseLoading}
+          onBuildFromImage={handleBuildLayersFromImage}
+          buildingScene={buildingScene}
+          buildSceneMsg={buildSceneMsg}
         />
       ) : !displayImage ? (
         <EmptyState
@@ -4009,6 +4360,8 @@ export default function Home() {
         apiKey={apiKey}
         onEditApiKey={handleEditApiKey}
         onClearApiKey={handleClearApiKey}
+        openaiApiKey={openaiApiKey}
+        setOpenaiApiKey={setOpenaiApiKey}
         selectedModel={selectedModel}
         setSelectedModel={setSelectedModel}
       />
@@ -4058,6 +4411,11 @@ export default function Home() {
         layerLabel={
           mode === 'parallax' && activeLayer
             ? LAYER_ROLES[activeLayer.role].short
+            : undefined
+        }
+        promptPlaceholder={
+          mode === 'parallax' && activeLayer
+            ? LAYER_ROLES[activeLayer.role].defaultPrompt
             : undefined
         }
       />

@@ -1,5 +1,7 @@
 'use client'
 
+import { resolveProvider, type Provider } from '@/app/lib/provider'
+
 export type ModelOption = {
   value: string
   label: string
@@ -14,12 +16,25 @@ export type ModelOption = {
   approxSecondsPerCall: number
 }
 
+/** Which upstream a model value routes to (derived from its prefix). */
+export function modelProvider(value: string): Provider {
+  return resolveProvider(value)
+}
+
 
 export const MODELS: ModelOption[] = [
   {
+    // OpenAI's own Images API (BYO OpenAI key), NOT via OpenRouter.
+    value: 'openai-direct/gpt-image-2',
+    label: 'ChatGPT Image 2.0 (OpenAI direct)',
+    hint: 'OpenAI API key · gpt-image-2 · Images API',
+    maxAttempts: 1,
+    approxSecondsPerCall: 60,
+  },
+  {
     value: 'openai/gpt-5.4-image-2',
     label: 'GPT-5.4 Image 2',
-    hint: 'OpenAI · high fidelity · slower',
+    hint: 'OpenRouter · high fidelity · slower',
     maxAttempts: 1,
     approxSecondsPerCall: 240,
   },
@@ -47,7 +62,7 @@ export const MODELS: ModelOption[] = [
 ]
 
 
-export const DEFAULT_MODEL = 'google/gemini-3.1-flash-image-preview'
+export const DEFAULT_MODEL = 'openai-direct/gpt-image-2'
 
 export function getModelConfig(value: string): ModelOption {
   return (

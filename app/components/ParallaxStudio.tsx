@@ -333,15 +333,20 @@ export function LayerPanel({
   onSelect,
   onClearLayer,
   onScrollSpeedChange,
+  onBuildFromImage,
+  buildingScene,
 }: {
   layers: ParallaxLayer[]
   activeIdx: number
   onSelect: (idx: number) => void
   onClearLayer: (idx: number) => void
   onScrollSpeedChange: (idx: number, speed: number) => void
+  onBuildFromImage?: (file: File) => void
+  buildingScene?: boolean
 }) {
   const recommendedIdx = getRecommendedLayerIndex(layers)
   const completedCount = layers.filter((l) => l.imageUrl).length
+  const buildInputRef = useRef<HTMLInputElement>(null)
 
   return (
     <aside
@@ -367,6 +372,42 @@ export function LayerPanel({
           back → front
         </span>
       </div>
+
+      {onBuildFromImage && (
+        <>
+          <input
+            ref={buildInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              if (file) onBuildFromImage(file)
+              e.target.value = ''
+            }}
+          />
+          <button
+            onClick={() => buildInputRef.current?.click()}
+            disabled={buildingScene}
+            className="btn btn-primary w-full justify-center"
+            title="Pick one image — AI builds Near, Mid, Far, and Sky layers matching its mood"
+            style={{ opacity: buildingScene ? 0.6 : 1 }}
+          >
+            {buildingScene ? (
+              <Icons.Spinner size={13} />
+            ) : (
+              <Icons.Image size={13} />
+            )}
+            {buildingScene ? 'Building…' : 'Build from image'}
+          </button>
+          <p
+            className="mb-1 text-[10px] leading-snug"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            One image → all 4 layers in its style. Overwrites existing layers.
+          </p>
+        </>
+      )}
 
       {completedCount < layers.length && recommendedIdx !== null && (
         <div
@@ -730,6 +771,12 @@ export function ParallaxStudio({
   onPickFile,
   onGenerate,
   onDropFile,
+  onReviseLayer,
+  reviseLoading,
+  // Build all 4 layers from one reference image
+  onBuildFromImage,
+  buildingScene,
+  buildSceneMsg,
 }: {
   layers: ParallaxLayer[]
   activeIdx: number
@@ -758,8 +805,16 @@ export function ParallaxStudio({
   onPickFile: () => void
   onGenerate: () => void
   onDropFile: (f: File) => void
+  /** Edit the active layer in place from a free-text instruction. */
+  onReviseLayer?: (notes: string) => void
+  reviseLoading?: boolean
+  /** Build all four layers at once from a single reference image. */
+  onBuildFromImage?: (file: File) => void
+  buildingScene?: boolean
+  buildSceneMsg?: string | null
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
+  const [reviseNotes, setReviseNotes] = useState('')
   const activeLayer = layers[activeIdx]
   const isEmpty = !activeImage
   const populatedCount = layers.filter((l) => l.imageUrl).length
@@ -807,9 +862,26 @@ export function ParallaxStudio({
         onSelect={setActiveIdx}
         onClearLayer={onClearLayer}
         onScrollSpeedChange={onScrollSpeedChange}
+        onBuildFromImage={onBuildFromImage}
+        buildingScene={buildingScene}
       />
 
       <div className="flex flex-1 flex-col gap-3 px-4 pb-4 pt-3 sm:px-6">
+        {buildingScene && (
+          <div
+            className="anim-slide-up flex items-center gap-2 rounded-[var(--radius-md)] px-3 py-2.5 text-[12px]"
+            style={{
+              background: 'var(--accent-bg)',
+              border: '1px solid var(--accent-border)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <Icons.Spinner size={13} />
+            <span>
+              {buildSceneMsg || 'Building all layers from your image…'}
+            </span>
+          </div>
+        )}
         <MultiLayerPreview layers={layers} previewHeight={140} />
 
         {isEmpty ? (
@@ -917,6 +989,22 @@ export function ParallaxStudio({
               </div>
             )}
 
+            {!isResult && !autoExtending && onReviseLayer && (
+              <RevisePanel
+                layerLabel={LAYER_ROLES[activeLayer.role].short}
+                isKeyed={!LAYER_ROLES[activeLayer.role].isOpaque}
+                value={reviseNotes}
+                setValue={setReviseNotes}
+                onSubmit={() => {
+                  const notes = reviseNotes.trim()
+                  if (!notes) return
+                  onReviseLayer(notes)
+                }}
+                loading={!!reviseLoading}
+                disabled={loading || !activeImage}
+              />
+            )}
+
             {!isResult && (
               <ParallaxTargetBar
                 dimensions={activeDimensions}
@@ -944,6 +1032,87 @@ export function ParallaxStudio({
           </>
         )}
       </div>
+    </div>
+  )
+}
+
+/**
+ * Revise panel — feed the current layer render back to the model with a
+ * free-text instruction so the user can iterate on it ("make the sky warmer",
+ * "remove the leftmost tree", "add more clouds") without re-generating from
+ * scratch. Lives under the active-layer canvas, above the target/export bar.
+ */
+
+export function RevisePanel({
+  layerLabel,
+  isKeyed,
+  value,
+  setValue,
+  onSubmit,
+  loading,
+  disabled,
+}: {
+  layerLabel: string
+  isKeyed: boolean
+  value: string
+  setValue: (v: string) => void
+  onSubmit: () => void
+  loading: boolean
+  disabled: boolean
+}) {
+  const canSubmit = !loading && !disabled && !!value.trim()
+  return (
+    <div
+      className="anim-slide-up flex w-full flex-wrap items-center gap-2 rounded-[var(--radius-lg)] p-2.5"
+      style={{
+        background: 'var(--bg-elev)',
+        border: '1px solid var(--border-strong)',
+        boxShadow: '0 12px 32px -16px rgba(0,0,0,0.6)',
+      }}
+    >
+      <div className="flex items-center gap-1.5 pl-1">
+        <span style={{ color: 'var(--accent)' }} aria-hidden>
+          <Icons.Sparkle size={14} />
+        </span>
+        <span
+          className="text-[11px] font-medium uppercase tracking-wider"
+          style={{ color: 'var(--text-muted)' }}
+        >
+          Revise {layerLabel}
+        </span>
+      </div>
+      <input
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && canSubmit) {
+            e.preventDefault()
+            onSubmit()
+          }
+        }}
+        disabled={loading || disabled}
+        placeholder={
+          isKeyed
+            ? 'Describe a change — e.g. “add a few more distant trees”, “make the silhouettes taller”…'
+            : 'Describe a change — e.g. “warmer sky”, “add soft clouds”, “deeper blue at the top”…'
+        }
+        className="min-w-0 flex-1 rounded-[var(--radius-sm)] px-3 py-2 text-[13px]"
+        style={{
+          background: 'var(--surface)',
+          border: '1px solid var(--border)',
+          color: 'var(--text)',
+        }}
+        aria-label={`Revision instruction for the ${layerLabel} layer`}
+      />
+      <button
+        onClick={onSubmit}
+        disabled={!canSubmit}
+        className="btn btn-primary"
+        title="Send the current layer image to the AI with this change instruction"
+      >
+        {loading ? <Icons.Spinner size={14} /> : <Icons.Sparkle size={14} />}
+        {loading ? 'Revising…' : 'Revise'}
+      </button>
     </div>
   )
 }

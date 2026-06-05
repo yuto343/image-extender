@@ -167,6 +167,21 @@ export const Icons = {
   Mountain: svg(
     <path d="M3 19l5-7 4 5 3-3 6 5H3z M8 8a2 2 0 1 0 0 .01" />
   ),
+  /** Pencil — edit / revise. */
+  Pencil: svg(
+    <>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z" />
+    </>
+  ),
+  /** Building — a structure with windows, for the buildings mode. */
+  Building: svg(
+    <>
+      <rect x="4" y="3" width="16" height="18" rx="1" />
+      <path d="M9 7h2 M13 7h2 M9 11h2 M13 11h2 M9 15h2 M13 15h2" />
+      <path d="M4 21h16" />
+    </>
+  ),
   /** Sprout / leaf — visual metaphor for decoration props. */
   Sprout: svg(
     <>

@@ -83,6 +83,8 @@ export function ModeToggle({
     { value: 'parallax', label: 'Parallax', Icon: Icons.Mountain, hint: 'Sidescroller backgrounds' },
     { value: 'tile', label: 'Tiles', Icon: Icons.Layers, hint: 'Seamless tile textures' },
     { value: 'props', label: 'Props', Icon: Icons.Sprout, hint: 'Scatter decorations' },
+    { value: 'building', label: 'Buildings', Icon: Icons.Building, hint: 'Pixel-snapped buildings' },
+    { value: 'object', label: 'Objects', Icon: Icons.Sparkle, hint: 'Pixel-snapped objects' },
     { value: 'sprite', label: 'Sprite', Icon: Icons.Play, hint: 'Character animations' },
   ]
   return (

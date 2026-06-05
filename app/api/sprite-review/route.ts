@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { resolveProvider } from '@/app/lib/provider'
+import { openaiChatCompletion } from '@/app/lib/openaiServer'
 
 // QA ART DIRECTOR for sprite sheets — the review half of the sprite pipeline.
 //
@@ -159,14 +161,23 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Missing sprite sheet image' }, { status: 400 })
     }
 
-    const openRouterKey =
-      typeof apiKey === 'string' && apiKey.trim()
-        ? apiKey.trim()
-        : process.env.OPENROUTER_API_KEY
+    const provider = resolveProvider(model)
+    const clientKey =
+      typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : ''
+    const upstreamKey =
+      clientKey ||
+      (provider === 'openai'
+        ? process.env.OPENAI_API_KEY
+        : process.env.OPENROUTER_API_KEY)
 
-    if (!openRouterKey) {
+    if (!upstreamKey) {
       return NextResponse.json(
-        { error: 'OpenRouter API key missing. Add one in Settings.' },
+        {
+          error:
+            provider === 'openai'
+              ? 'OpenAI API key missing. Add one in Settings.'
+              : 'OpenRouter API key missing. Add one in Settings.',
+        },
         { status: 401 }
       )
     }
@@ -255,34 +266,51 @@ Review the attached sprite sheet${hasAnchor ? ' against the character anchor' : 
     }
     content.push({ type: 'text', text: userText })
 
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${openRouterKey}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': request.headers.get('referer') || 'http://localhost:3000',
-        'X-Title': 'AI Image Extender - Sprite QA',
-      },
-      body: JSON.stringify({
-        model: modelId,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content },
-        ],
-        max_tokens: 600,
-        temperature: 0.2,
-      }),
-    })
+    const messages = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content },
+    ]
 
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      return NextResponse.json(
-        { error: errorData.error?.message || 'Failed to review sprite sheet' },
-        { status: response.status }
-      )
+    let data: any
+    if (provider === 'openai') {
+      const result = await openaiChatCompletion({
+        apiKey: upstreamKey,
+        messages,
+        maxTokens: 600,
+        temperature: 0.2,
+      })
+      if (!result.ok) {
+        return NextResponse.json({ error: result.error }, { status: result.status })
+      }
+      data = result.data
+    } else {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${upstreamKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': request.headers.get('referer') || 'http://localhost:3000',
+          'X-Title': 'AI Image Extender - Sprite QA',
+        },
+        body: JSON.stringify({
+          model: modelId,
+          messages,
+          max_tokens: 600,
+          temperature: 0.2,
+        }),
+      })
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}))
+        return NextResponse.json(
+          { error: errorData.error?.message || 'Failed to review sprite sheet' },
+          { status: response.status }
+        )
+      }
+
+      data = await response.json()
     }
 
-    const data = await response.json()
     const raw = data.choices?.[0]?.message?.content
     const text =
       typeof raw === 'string'

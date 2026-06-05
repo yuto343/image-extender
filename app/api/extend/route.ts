@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { resolveProvider } from '@/app/lib/provider'
+import { openaiGenerateImage } from '@/app/lib/openaiServer'
 
 // Default model when the client doesn't specify one.
 const DEFAULT_MODEL = 'google/gemini-3.1-flash-image-preview'
@@ -84,20 +86,29 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    const modelId = (typeof model === 'string' && model.trim()) ? model.trim() : DEFAULT_MODEL
+    const provider = resolveProvider(modelId)
+
     // Prefer client-provided key (BYOK model for open-source use), fall back
     // to env var for local development and hosted demos.
-    const openRouterKey = (typeof apiKey === 'string' && apiKey.trim())
-      ? apiKey.trim()
-      : process.env.OPENROUTER_API_KEY
+    const clientKey = (typeof apiKey === 'string' && apiKey.trim()) ? apiKey.trim() : ''
+    const upstreamKey =
+      clientKey ||
+      (provider === 'openai'
+        ? process.env.OPENAI_API_KEY
+        : process.env.OPENROUTER_API_KEY)
 
-    if (!openRouterKey) {
+    if (!upstreamKey) {
       return NextResponse.json(
-        { error: 'OpenRouter API key missing. Add one in Settings.' },
+        {
+          error:
+            provider === 'openai'
+              ? 'OpenAI API key missing. Add one in Settings.'
+              : 'OpenRouter API key missing. Add one in Settings.',
+        },
         { status: 401 }
       )
     }
-
-    const modelId = (typeof model === 'string' && model.trim()) ? model.trim() : DEFAULT_MODEL
 
     // Create inpainting prompt
     const directionDescriptions = {
@@ -285,10 +296,44 @@ KEY INSTRUCTIONS:
       prompt += `\n\nOUTPUT DIMENSIONS: Return the image at exactly ${chunkW}x${chunkH} pixels — the same dimensions as the input image. Fill every gray pixel in the blank area. Do NOT return a different size or aspect ratio.`
     }
 
+    // OpenAI-direct path — the expanded canvas (with its gray fill area) is
+    // handed to the Images edit endpoint as the single reference image.
+    if (provider === 'openai') {
+      const outW =
+        extensionInfo?.newWidth ||
+        (chunkInfo
+          ? chunkInfo.direction === 'left' || chunkInfo.direction === 'right'
+            ? chunkInfo.chunkWidth + chunkInfo.extensionSize
+            : chunkInfo.originalWidth
+          : 1024)
+      const outH =
+        extensionInfo?.newHeight ||
+        (chunkInfo
+          ? chunkInfo.direction === 'up' || chunkInfo.direction === 'down'
+            ? chunkInfo.chunkHeight + chunkInfo.extensionSize
+            : chunkInfo.originalHeight
+          : 1024)
+
+      const result = await openaiGenerateImage({
+        apiKey: upstreamKey,
+        model: modelId,
+        prompt,
+        width: outW,
+        height: outH,
+        refImages: [expandedCanvas],
+      })
+
+      if (!result.ok) {
+        console.error('OpenAI image error:', result.error)
+        return NextResponse.json({ error: result.error }, { status: result.status })
+      }
+      return NextResponse.json({ imageUrl: result.imageUrl, chunkInfo })
+    }
+
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${openRouterKey}`,
+        'Authorization': `Bearer ${upstreamKey}`,
         'Content-Type': 'application/json',
         'HTTP-Referer': request.headers.get('referer') || 'http://localhost:3000',
         'X-Title': 'AI Image Extender',

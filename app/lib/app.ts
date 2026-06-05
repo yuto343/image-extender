@@ -44,6 +44,10 @@ export const EXTENSION_PERCENT = 38
 
 export const STORAGE_KEY = 'extender:api_key'
 
+// Separate key for OpenAI's own API (used by `openai-direct/*` models). Kept
+// distinct from the OpenRouter key so the user can have both saved at once.
+export const STORAGE_OPENAI_KEY = 'extender:openai_api_key'
+
 export const STORAGE_MODEL = 'extender:model'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -51,7 +55,7 @@ export const STORAGE_MODEL = 'extender:model'
 // ─────────────────────────────────────────────────────────────────────────────
 
 
-export type Mode = 'extender' | 'parallax' | 'tile' | 'sprite' | 'props'
+export type Mode = 'extender' | 'parallax' | 'tile' | 'sprite' | 'props' | 'building' | 'object'
 
 export const STORAGE_MODE = 'extender:mode'
 
